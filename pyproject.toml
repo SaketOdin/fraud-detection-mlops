@@ -31,7 +31,7 @@ dependencies = [
 
 [project.optional-dependencies]
 # Postgres backend for the MLflow server (docker-compose / dev container).
-postgres = ["psycopg2-binary>=2.9"]
+postgres = ["psycopg[binary]>=3.2"]  # SQLAlchemy 2.1 maps postgresql:// to psycopg 3
 # Optional cross-check of the native TreeSHAP contributions against the shap package.
 shap = ["shap>=0.46"]
 dev = [
