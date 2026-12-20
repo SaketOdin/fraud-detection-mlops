@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+.env
+.coverage
+htmlcov/
+# generated data, features, models, MLflow state and reports (reproducible from a seed)
+/.fdm/
+/.fdm-*/
+/mlruns/
+/mlartifacts/
+*.db
+*.parquet
+*.joblib
+/reports/
+/shadow*.jsonl

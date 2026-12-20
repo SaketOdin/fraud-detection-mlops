@@ -1,0 +1,89 @@
+# Scoring API on Kubernetes. MLflow (tracking + registry) is expected to run as its own service with
+# a managed Postgres backend; the API only reads from it.
+#
+# Note on the online feature store: the shipped adapter is in-memory, so each replica holds its own
+# velocity state. That is fine for a demo but not for production traffic spread over replicas;
+# a shared store (Redis behind the same OnlineFeatureStore port) is required before scaling out.
+apiVersion: v1
+kind: Namespace
+metadata: { name: fraud }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: fraud-api-config, namespace: fraud }
+data:
+  FDM_ENV: prod
+  FDM_MLFLOW_TRACKING_URI: http://mlflow.mlops.svc.cluster.local:5000
+  FDM_REGISTERED_MODEL_NAME: fraud-detector
+  FDM_SHADOW_ENABLED: "true"
+  FDM_SHADOW_LOG_PATH: /data/shadow_log.jsonl
+  FDM_LLM_PROVIDER: fake
+  FDM_TOP_REASONS: "3"
+---
+# Secrets (FDM_ADMIN_TOKEN, ANTHROPIC_API_KEY if FDM_LLM_PROVIDER=claude) live in `fraud-api-secrets`,
+# ideally synced from a secrets manager via External Secrets Operator.
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: fraud-api, namespace: fraud }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: fraud-api } }
+  template:
+    metadata:
+      labels: { app: fraud-api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "8000", prometheus.io/path: /metrics }
+    spec:
+      securityContext: { runAsNonRoot: true, runAsUser: 10001, fsGroup: 10001 }
+      containers:
+        - name: api
+          image: ghcr.io/saketodin/fraud-detection-mlops:latest
+          ports: [{ containerPort: 8000 }]
+          envFrom:
+            - configMapRef: { name: fraud-api-config }
+            - secretRef: { name: fraud-api-secrets, optional: true }
+          env:
+            - { name: FDM_WORK_DIR, value: /data }
+            - { name: HOME, value: /data }
+          resources:
+            requests: { cpu: 500m, memory: 512Mi }
+            limits: { cpu: "2", memory: 1Gi }
+          startupProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 5, failureThreshold: 30 }
+          readinessProbe: { httpGet: { path: /readyz, port: 8000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 8000 }, periodSeconds: 10 }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: ["ALL"] }
+          volumeMounts:
+            - { name: data, mountPath: /data }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - { name: data, emptyDir: {} }
+        - { name: tmp, emptyDir: {} }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: fraud-api, namespace: fraud }
+spec:
+  selector: { app: fraud-api }
+  ports: [{ port: 80, targetPort: 8000 }]
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: fraud-api, namespace: fraud }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: fraud-api }
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } }
+  behavior:
+    scaleDown: { stabilizationWindowSeconds: 300 }
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: fraud-api, namespace: fraud }
+spec:
+  minAvailable: 1
+  selector: { matchLabels: { app: fraud-api } }

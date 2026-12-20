@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - name: Lint
+        run: ruff check .
+      - name: Type check
+        run: mypy fdm tests scripts
+      - name: Tests (features, leakage, parity, training, gate, registry, API, CLI)
+        run: pytest -q
+
+  model-quality-gate:
+    # Fixed-seed synthetic data -> train -> fail the build if the holdout PR-AUC or expected cost regresses.
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 15
+    env:
+      MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
+      MLFLOW_DISABLE_AGENT_HINT: "1"
+      FDM: fdm --work-dir .fdm-ci --registry local
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e .
+      - name: Generate data (synthetic, seed 7)
+        run: $FDM generate --seed 7 --customers 1200 --days 120
+      - name: Point-in-time features
+        run: $FDM features
+      - name: Train (logistic regression + LightGBM, 3 Optuna trials)
+        run: $FDM train --trials 3 > train.json
+      - name: Quality gate on the time-based holdout
+        # Thresholds sit well below the values measured locally on seed 7 (selected model: LightGBM,
+        # PR-AUC 0.893, $84 per 1k transactions, 97.6% savings vs no model; logistic regression scored
+        # 0.885 / $134 / 96.1%) so that only a real regression fails the build.
+        run: $FDM evaluate --min-pr-auc 0.75 --max-cost-per-1k 300 --min-savings-pct 85 | tee gate.json
+      - name: Lifecycle demo (v1 -> drift -> detect -> v2 -> gate) with MLflow
+        run: fdm --work-dir .fdm-demo demo --quick
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: model-quality
+          path: |
+            train.json
+            gate.json
+            .fdm-demo/reports/
+          if-no-files-found: ignore
+
+  registry-postgres:
+    # The MLflow registry contract against a real Postgres backend.
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: mlflow, POSTGRES_PASSWORD: mlflow, POSTGRES_DB: mlflow }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U mlflow" --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12", cache: pip }
+      - run: pip install -e ".[dev,postgres]"
+      - name: Registry contract on MLflow + Postgres
+        env:
+          FDM_TEST_POSTGRES_URL: postgresql://mlflow:mlflow@localhost:5432/mlflow
+          MLFLOW_DISABLE_AGENT_HINT: "1"
+        run: pytest -q tests/test_registry.py -k postgres
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: ghcr.io/saketodin/fraud-detection-mlops:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

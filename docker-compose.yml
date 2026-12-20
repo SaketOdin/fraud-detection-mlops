@@ -1,0 +1,64 @@
+# Local stack: scoring API + MLflow tracking/registry server (Postgres backend) + Postgres + Prometheus.
+#   docker compose up --build -d postgres mlflow
+#   docker compose run --rm trainer          # runs the lifecycle demo against the MLflow server
+#   docker compose up -d api prometheus      # API loads the champion from the registry
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: mlflow
+      POSTGRES_PASSWORD: mlflow
+      POSTGRES_DB: mlflow
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mlflow"]
+      interval: 5s
+      retries: 10
+
+  mlflow:
+    # Same MLflow major version as the client in pyproject.toml, plus the Postgres driver.
+    image: python:3.12-slim
+    command: >
+      sh -c "pip install --no-cache-dir 'mlflow>=3.0,<4' psycopg2-binary &&
+             mlflow server --host 0.0.0.0 --port 5000
+             --backend-store-uri postgresql://mlflow:mlflow@postgres:5432/mlflow
+             --artifacts-destination /mlartifacts --serve-artifacts
+             --allowed-hosts mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1:5000"
+    ports: ["5000:5000"]
+    volumes: [mlartifacts:/mlartifacts]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  trainer:
+    build: .
+    image: ghcr.io/saketodin/fraud-detection-mlops:local
+    profiles: ["jobs"]
+    command: ["fdm", "demo"]
+    environment:
+      FDM_WORK_DIR: /data/work
+      FDM_MLFLOW_TRACKING_URI: http://mlflow:5000
+    volumes: [workdata:/data]
+    depends_on: [mlflow]
+
+  api:
+    build: .
+    image: ghcr.io/saketodin/fraud-detection-mlops:local
+    environment:
+      FDM_ENV: prod
+      FDM_MLFLOW_TRACKING_URI: http://mlflow:5000
+      FDM_SHADOW_ENABLED: "true"
+      FDM_LLM_PROVIDER: ${FDM_LLM_PROVIDER:-fake}
+      FDM_ADMIN_TOKEN: ${FDM_ADMIN_TOKEN:-change-me}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    ports: ["8000:8000"]
+    depends_on: [mlflow]
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    volumes: ["./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    ports: ["9090:9090"]
+
+volumes:
+  pgdata:
+  mlartifacts:
+  workdata:
