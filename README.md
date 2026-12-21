@@ -241,7 +241,7 @@ CI (`.github/workflows/devcontainer.yml`).
 Python 3.12 · scikit-learn · LightGBM · Optuna · MLflow · DuckDB · pandas · FastAPI · Pydantic ·
 structlog · Prometheus · Docker · Kubernetes · GitHub Actions · Anthropic Claude API (optional).
 
-Built with AI assistance (Claude); design decisions are documented in `docs/`.
+Designed and directed by Saket Gupta; code largely written with Claude (AI pair-programmer). Design decisions are documented in `docs/`.
 
 ## License
 
