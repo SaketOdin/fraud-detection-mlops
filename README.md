@@ -18,6 +18,53 @@ prediction drift, significance-tested decay) and a retraining loop, plus a CI mo
 ![Python](https://img.shields.io/badge/python-3.12%2B-blue)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
+## Contents
+
+- [The problem](#the-problem)
+- [The solution](#the-solution)
+- [Highlights](#highlights)
+- [Architecture](#architecture)
+- [High-level design](#high-level-design)
+- [Low-level design](#low-level-design)
+- [How the key pieces work](#how-the-key-pieces-work)
+- [Design decisions](#design-decisions)
+- [Quick start (no Docker, no API key)](#quick-start-no-docker-no-api-key)
+- [Lifecycle demo results (synthetic data, seed 42)](#lifecycle-demo-results-synthetic-data-seed-42)
+- [CI model-quality gate](#ci-model-quality-gate)
+- [CLI](#cli)
+- [API](#api)
+- [Optional LLM touch](#optional-llm-touch)
+- [Public dataset adapter](#public-dataset-adapter)
+- [Configuration](#configuration)
+- [Project layout](#project-layout)
+- [What is and isn't verified](#what-is-and-isnt-verified)
+- [Run in a dev container](#run-in-a-dev-container)
+- [Built with](#built-with)
+- [Glossary](#glossary)
+- [License](#license)
+
+## The problem
+
+Training a fraud model in a notebook is the easy part. Most of the trouble comes later:
+
+- **It looked great in tests and fails live,** because a feature used information from the future.
+- **Accuracy means little.** Missing one $5,000 fraud costs more than checking ten small payments.
+- **Analysts have limited time.** A model that raises 1,000 alerts a day is useless to a team of three.
+- **Fraud changes.** The model gets worse, and nobody notices, because the truth arrives weeks later.
+- **Replacing the model** is a risk in itself.
+
+## The solution
+
+The complete life of a fraud model, not only the training:
+
+1. Features use only what was known at the moment of each payment.
+2. Decision limits are chosen by **money lost**, within the number of cases analysts can check.
+3. A new model must beat the current one on the same payments before it can take over.
+4. It first runs in **shadow**: it scores real traffic, and nobody acts on it.
+5. Monitoring compares new payments with the training data and starts retraining when they drift apart.
+
+All payments are made up by a generator, so the numbers show that the pipeline works, not how it would do on real fraud.
+
 ## Highlights
 
 | Area | What's implemented |
@@ -54,6 +101,127 @@ flowchart LR
 ```
 
 Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Decisions: [docs/adr/](docs/adr/).
+
+## High-level design
+
+### Main parts
+
+| Part | What it is responsible for | Code |
+|---|---|---|
+| **Payment generator** | Creates payments with known fraud. | [`generate`](fdm/data/generator.py) |
+| **Features** | Works out facts such as "payments in the last hour". | [`compute_features`](fdm/features/offline.py) |
+| **Training** | Trains, adjusts and chooses the cheapest limits. | [`train_on_frame`](fdm/training/train.py) |
+| **Model registry** | Keeps every model and marks the active one. | [`MlflowRegistry`](fdm/registry/mlflow_backend.py) |
+| **Promotion gate** | Lets a new model in only if it clearly wins. | [`decide`](fdm/registry/gate.py) |
+| **Scoring API** | Gives a decision and reasons. | [`create_app`](fdm/serving/api.py) |
+| **Live features** | Keeps running totals for each card. | [`InMemoryOnlineStore`](fdm/features/online.py) |
+| **Drift monitor** | Compares new payments with training payments. | [`monitor`](fdm/monitoring/drift.py) |
+| **Cost model** | Chooses limits that lose the least money. | [`select_thresholds`](fdm/training/costs.py) |
+
+### Layers
+
+| Layer | Purpose | Where |
+|---|---|---|
+| Command line and steps | Every job, from data to monitoring | [`fdm/cli.py`](fdm/cli.py), [`fdm/pipeline`](fdm/pipeline) |
+| Data | Generator and public-file reader | [`fdm/data`](fdm/data) |
+| Features | One definition, two ways to compute it | [`fdm/features`](fdm/features) |
+| Training | Splits, models, limits and scores | [`fdm/training`](fdm/training) |
+| Model registry | Versions, gate and model card | [`fdm/registry`](fdm/registry) |
+| Serving | Live scoring and analyst notes | [`fdm/serving`](fdm/serving), [`fdm/llm`](fdm/llm) |
+| Monitoring | Notices change over time | [`fdm/monitoring`](fdm/monitoring) |
+| Shared basics | Settings, logs and a smoke test | [`fdm/config.py`](fdm/config.py), [`fdm/observability.py`](fdm/observability.py), [`scripts`](scripts) |
+
+## Low-level design
+
+### Step by step: from data to a live model
+
+1. generate() makes payments, some fraudulent. [`generate`](fdm/data/generator.py)
+2. compute_features() uses only what was known before each payment. [`compute_features`](fdm/features/offline.py)
+3. Recent payments whose fraud reports have not arrived are left out. [`mature_window`](fdm/training/split.py)
+4. Models are trained on older data and tested on newer data. [`train_on_frame`](fdm/training/train.py)
+5. Limits are chosen by total money lost, not by accuracy. [`select_thresholds`](fdm/training/costs.py)
+6. The model is stored with everything it needs to run. [`step_register`](fdm/pipeline/steps.py)
+7. The gate compares it with the active model on the same payments. [`decide`](fdm/registry/gate.py)
+
+### Step by step: scoring one payment
+
+1. A payment is posted to the score address. [`create_app.score`](fdm/serving/api.py)
+2. Facts are read from running totals, before this payment is added. [`InMemoryOnlineStore.get_features`](fdm/features/online.py)
+3. The active model gives a probability. [`Scorer.score`](fdm/serving/scorer.py)
+4. The probability and amount become approve, review or decline. [`decide`](fdm/training/costs.py)
+5. The strongest reasons are added. [`ModelBundle.reasons`](fdm/training/models.py)
+6. A waiting model scores the same payment silently and is only logged. [`Scorer.shadow`](fdm/serving/scorer.py)
+
+### Features (version `v1`)
+
+- **Counts and amounts** per card, device and merchant over 1 hour, 24 hours and 7 days.
+- **Card behaviour:** time since the last payment, distance and speed between payments, new device, amount compared with the usual.
+- **Merchant risk:** past fraud rate, pulled towards 1% when a merchant has few payments.
+- Amount, hour, night, online, and category.
+
+The formulas are defined once. An offline version (for training) and an online version (running totals for live scoring) both use them, and a test proves that they give the same numbers.
+
+### Three possible answers
+
+```mermaid
+flowchart LR
+    P[Payment] --> F[Features before this payment] --> M[Fraud probability p]
+    M --> D{p above the decline limit?}
+    D -->|yes| X[Decline]
+    D -->|no| E{"p x (amount + fee) above the review limit?"}
+    E -->|yes| R[Send to an analyst]
+    E -->|no| A[Approve]
+```
+
+The review limit uses **expected loss**, so a likely fraud of $3 may pass while a doubtful payment of $3,000 is checked.
+
+### How the limits are chosen
+
+| Cost | Default |
+|---|---|
+| Chargeback fee | $15 |
+| One analyst review | $4 |
+| Declining an honest customer | $12 |
+| Reviews the team can do | 60 a day |
+
+`select_thresholds()` tries every useful cut-off on validation data and keeps the cheapest one within the team's capacity. Declining needs 90% precision.
+
+### Promotion gate
+
+A challenger becomes champion only if **all** checks pass: PR-AUC of at least 0.20, alerts within capacity, tested on the same payments as the champion, lower expected cost, and higher PR-AUC. The old champion is kept as `previous`, so going back is quick.
+
+### Late truth
+
+Fraud reports arrive late. Payments from the last 21 days are left out of training, because "no report yet" does not mean "honest".
+
+### Monitoring
+
+PSI measures how far a feature has moved: from 0.1 is moderate, from 0.2 is major. The model's own output is watched in the same way. A fall in quality is reported only when a significance test supports it.
+
+## How the key pieces work
+
+- **No leakage** (`fdm/features/offline.py`, ADR 0001). A feature at `t` uses transactions with
+  `ts < t` and labels with `label_ts < t`. `tests/test_no_leakage.py` deletes every row and label after
+  a cut-off and asserts earlier features are identical; a hand-worked example pins window edges.
+- **No training/serving skew** (`fdm/features/online.py`, ADR 0004). Shared definitions, sums in
+  integer cents, and a replay test demanding online == offline for every feature.
+- **Thresholds in dollars** (`fdm/training/costs.py`, ADR 0002). Decline above a precision target;
+  review when expected loss clears a bar tuned under capacity.
+- **Promotion is code** (`fdm/registry/gate.py`, ADR 0003). Same holdout fingerprint, strictly lower
+  cost and strictly higher PR-AUC, plus floor and capacity checks; every branch tested.
+- **Drift** (`fdm/monitoring/`, ADR 0005). Frozen PSI bins in the bundle; decay judged on recall at the
+  operating point with a z-test (design effect for clustered fraud), because PR-AUC and cost move with
+  prevalence.
+
+## Design decisions
+
+| Decision | Why |
+|---|---|
+| Only use what was known at the time | Otherwise the model looks great in tests and fails in real life |
+| One place for feature formulas | Training and live scoring give the same numbers, and a test proves it |
+| Choose limits by money | Missing a large fraud costs more than checking a small payment |
+| Shadow mode | A new model is watched on real traffic with no risk |
+| A gate with rules | Nobody can switch models on a feeling |
 
 ## Quick start (no Docker, no API key)
 
@@ -129,21 +297,6 @@ The build fails if PR-AUC < 0.75, cost per 1k transactions > $300 or savings < 8
 The same job then runs `fdm demo --quick` with MLflow. Other jobs: lint, mypy, tests, the registry
 contract against a real Postgres-backed MLflow, and the Docker build.
 
-## How the key pieces work
-
-- **No leakage** (`fdm/features/offline.py`, ADR 0001). A feature at `t` uses transactions with
-  `ts < t` and labels with `label_ts < t`. `tests/test_no_leakage.py` deletes every row and label after
-  a cut-off and asserts earlier features are identical; a hand-worked example pins window edges.
-- **No training/serving skew** (`fdm/features/online.py`, ADR 0004). Shared definitions, sums in
-  integer cents, and a replay test demanding online == offline for every feature.
-- **Thresholds in dollars** (`fdm/training/costs.py`, ADR 0002). Decline above a precision target;
-  review when expected loss clears a bar tuned under capacity.
-- **Promotion is code** (`fdm/registry/gate.py`, ADR 0003). Same holdout fingerprint, strictly lower
-  cost and strictly higher PR-AUC, plus floor and capacity checks; every branch tested.
-- **Drift** (`fdm/monitoring/`, ADR 0005). Frozen PSI bins in the bundle; decay judged on recall at the
-  operating point with a z-test (design effect for clustered fraud), because PR-AUC and cost move with
-  prevalence.
-
 ## CLI
 
 ```text
@@ -194,6 +347,43 @@ MLflow URI, cost model (`FDM_CHARGEBACK_FEE`, `FDM_REVIEW_COST`, `FDM_FALSE_DECL
 `FDM_ALERTS_PER_DAY`, `FDM_DECLINE_PRECISION`), `FDM_LABEL_MATURITY_DAYS`, gate margins, shadow mode,
 LLM provider.
 
+<details>
+<summary>All 27 settings with their defaults</summary>
+
+From [`fdm/config.py`](fdm/config.py):
+
+| Environment variable | Default | Notes |
+|---|---|---|
+| `FDM_ENV` | `dev` |  |
+| `FDM_SERVICE_NAME` | `fraud-detection-mlops` |  |
+| `FDM_WORK_DIR` | `.fdm` |  |
+| `FDM_REGISTRY_BACKEND` | `mlflow` |  |
+| `FDM_MLFLOW_TRACKING_URI` | empty | empty -> sqlite:///<work_dir>/mlflow.db |
+| `FDM_MLFLOW_EXPERIMENT` | `fraud-detection` |  |
+| `FDM_REGISTERED_MODEL_NAME` | `fraud-detector` |  |
+| `FDM_CHARGEBACK_FEE` | `15.0` |  |
+| `FDM_REVIEW_COST` | `4.0` |  |
+| `FDM_FALSE_DECLINE_COST` | `12.0` |  |
+| `FDM_ALERTS_PER_DAY` | `60.0` |  |
+| `FDM_DECLINE_PRECISION` | `0.9` |  |
+| `FDM_LABEL_MATURITY_DAYS` | `21` |  |
+| `FDM_GATE_MIN_PR_AUC_GAIN` | `0.0` |  |
+| `FDM_GATE_MIN_COST_REDUCTION_PCT` | `0.0` |  |
+| `FDM_GATE_FLOOR_PR_AUC` | `0.2` |  |
+| `FDM_SHADOW_ENABLED` | `True` |  |
+| `FDM_SHADOW_ALIAS` | `challenger` | registry alias scored in shadow mode ("previous" to watch the old champion) |
+| `FDM_SHADOW_LOG_PATH` | `shadow_log.jsonl` |  |
+| `FDM_ONLINE_WARMUP_PATH` | empty | optional parquet of recent transactions to replay into the online store |
+| `FDM_TOP_REASONS` | `3` |  |
+| `FDM_ADMIN_TOKEN` | empty | required in X-Admin-Token for POST /admin/reload when set |
+| `FDM_LLM_PROVIDER` | `fake` |  |
+| `FDM_LLM_MODEL` | `claude-opus-5-5` |  |
+| `FDM_LLM_EFFORT` | `low` |  |
+| `FDM_LLM_MAX_TOKENS` | `2000` |  |
+| `FDM_SEED` | `42` |  |
+
+</details>
+
 ## Project layout
 
 ```text
@@ -242,6 +432,17 @@ Python 3.12 · scikit-learn · LightGBM · Optuna · MLflow · DuckDB · pandas 
 structlog · Prometheus · Docker · Kubernetes · GitHub Actions · Anthropic Claude API (optional).
 
 Design decisions are documented in `docs/`.
+
+## Glossary
+
+| Word | Meaning |
+|---|---|
+| **Feature** | One fact about a payment that the model uses |
+| **Champion and challenger** | The active model, and the new one that wants its place |
+| **Drift** | When new data stops looking like the training data |
+| **Calibration** | Making "20% risk" really mean 20 out of 100 |
+| **Threshold** | The limit where the decision changes |
+| **Chargeback** | When a customer reports a payment as fraud |
 
 ## License
 
